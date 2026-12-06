@@ -27,6 +27,7 @@ app.add_middleware(
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "https://sadatmahmud.com",
+        "https://www.sadatmahmud.com",
     ],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
@@ -50,9 +51,59 @@ def load_bert_lookup() -> dict:
     try:
         with open(BERT_CACHE_FILE, "r", encoding="utf-8") as f:
             items = json.load(f)
-        return {item["title"]: item for item in items if "title" in item}
+        if isinstance(items, list):
+            return {item["title"]: item for item in items if isinstance(item, dict) and "title" in item}
+        if isinstance(items, dict) and isinstance(items.get("articles"), list):
+            return {
+                item["title"]: item
+                for item in items["articles"]
+                if isinstance(item, dict) and "title" in item
+            }
+        return {}
     except Exception:
         return {}
+
+
+def load_fallback_articles(bert_lookup: dict) -> list:
+    """Loads fallback articles from sample_top_news.json if live fetch fails."""
+    if not os.path.exists(BERT_CACHE_FILE):
+        return []
+    try:
+        with open(BERT_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        raw_items = data if isinstance(data, list) else data.get("articles", [])
+        if not isinstance(raw_items, list):
+            return []
+
+        processed = []
+        for idx, item in enumerate(raw_items[:10], start=1):
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title", "Untitled Headline")
+            analysis = analyze_text(title, item.get("description", ""), bert_lookup)
+            raw_cat = item.get("category")
+            if isinstance(raw_cat, list) and raw_cat:
+                category = raw_cat[0]
+            elif isinstance(raw_cat, str) and raw_cat:
+                category = raw_cat
+            else:
+                category = "world"
+
+            processed.append({
+                "rank": idx,
+                "id": item.get("id") or f"fallback-{idx}",
+                "title": title,
+                "url": item.get("url") or "#",
+                "source": item.get("source") or item.get("author") or "Cached Archive",
+                "category": category,
+                "published": item.get("published") or "",
+                "coverage_count": item.get("coverage_count", 1),
+                **analysis,
+            })
+        return processed
+    except Exception:
+        return []
 
 
 def analyze_text(title: str, description: str = "", bert_lookup: dict = None) -> dict:
@@ -126,37 +177,58 @@ def deduplicate_and_rank(raw_articles: list, threshold: float = 0.45) -> list:
 
 
 def refresh_news_cache():
+    bert_lookup = load_bert_lookup()
+
     if not API_KEY:
+        fallback = load_fallback_articles(bert_lookup)
+        if fallback:
+            STATE["articles"] = fallback
+            STATE["last_refreshed"] = int(time.time())
+            return
         raise HTTPException(status_code=500, detail="CURRENTS_API_KEY missing in environment")
 
-    bert_lookup = load_bert_lookup()
-    res = requests.get(
-        "https://api.currentsapi.services/v1/latest-news",
-        params={"apiKey": API_KEY, "language": "en", "page_size": 20},
-        timeout=15
-    ).json()
+    try:
+        resp = requests.get(
+            "https://api.currentsapi.services/v1/latest-news",
+            params={"apiKey": API_KEY, "language": "en", "page_size": 20},
+            timeout=15
+        )
+        resp.raise_for_status()
+        res = resp.json()
 
-    if res.get("status") != "ok":
-        raise HTTPException(status_code=502, detail=f"News API error: {res}")
+        if res.get("status") != "ok":
+            raise RuntimeError(f"News API error: {res}")
 
-    ranked = deduplicate_and_rank(res.get("news", []))
-    processed = []
-    for idx, item in enumerate(ranked, start=1):
-        analysis = analyze_text(item["title"], item.get("description", ""), bert_lookup)
-        processed.append({
-            "rank": idx,
-            "id": item.get("id"),
-            "title": item.get("title"),
-            "url": item.get("url"),
-            "source": item.get("author") or "Global Desk",
-            "category": (item.get("category") or ["world"])[0],
-            "published": item.get("published"),
-            "coverage_count": item.get("coverage_count", 1),
-            **analysis
-        })
+        ranked = deduplicate_and_rank(res.get("news", []))
+        processed = []
+        for idx, item in enumerate(ranked, start=1):
+            analysis = analyze_text(item["title"], item.get("description", ""), bert_lookup)
+            processed.append({
+                "rank": idx,
+                "id": item.get("id"),
+                "title": item.get("title"),
+                "url": item.get("url"),
+                "source": item.get("author") or "Global Desk",
+                "category": (item.get("category") or ["world"])[0],
+                "published": item.get("published"),
+                "coverage_count": item.get("coverage_count", 1),
+                **analysis
+            })
 
-    STATE["articles"] = processed
-    STATE["last_refreshed"] = int(time.time())
+        if processed:
+            STATE["articles"] = processed
+            STATE["last_refreshed"] = int(time.time())
+            return
+
+        raise RuntimeError("News API returned 0 articles")
+
+    except Exception as exc:
+        fallback = load_fallback_articles(bert_lookup)
+        if fallback:
+            STATE["articles"] = fallback
+            STATE["last_refreshed"] = int(time.time())
+            return
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.get("/")
@@ -192,7 +264,7 @@ def get_news(
 
 @app.post("/api/refresh")
 def manual_refresh():
-    # 3-minute cooldown protects your 250/day Currents API quota
+    # 3-minute cooldown protects your Currents API quota
     if time.time() - STATE["last_refreshed"] < 180:
         return {
             "status": "cooldown",
